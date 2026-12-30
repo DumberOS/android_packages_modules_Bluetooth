@@ -30,6 +30,7 @@
 #include "os/queue.h"
 #include "osi/include/stack_power_telemetry.h"
 #include "packet/packet_builder.h"
+#include "packet/raw_builder.h"
 #include "storage/storage_module.h"
 
 namespace bluetooth {
@@ -221,6 +222,31 @@ struct HciLayer::impl {
     } else {
       if (command_queue_.front().waiting_for_status_ == is_status) {
         command_queue_.front().GetCallback<TResponse>()->Invoke(std::move(response_view));
+      } else if (command_queue_.front().waiting_for_status_) {
+        // Command expects a Command Status event, but received a Command Complete.
+        // The completion callback is empty for status-waiting commands, so invoking
+        // it would crash. Convert the Command Complete into a Command Status event
+        // and deliver that to the status callback instead.
+        LOG_WARN(
+            "Received command complete for %s which expected command status",
+            OpCodeText(op_code).c_str());
+        ErrorCode status = ErrorCode::UNKNOWN_HCI_COMMAND;
+        auto payload_view = response_view.GetPayload();
+        if (payload_view.size() > 0) {
+          status = static_cast<ErrorCode>(payload_view[0]);
+        }
+        auto status_builder = CommandStatusBuilder::Create(
+            status,
+            response_view.GetNumHciCommandPackets(),
+            op_code,
+            std::make_unique<bluetooth::packet::RawBuilder>());
+        auto status_bytes = std::make_shared<std::vector<uint8_t>>();
+        BitInserter bit_inserter(*status_bytes);
+        status_builder->Serialize(bit_inserter);
+        auto status_response = CommandStatusView::Create(
+            EventView::Create(PacketView<kLittleEndian>(status_bytes)));
+        ASSERT(status_response.IsValid());
+        command_queue_.front().GetCallback<CommandStatusView>()->Invoke(std::move(status_response));
       } else {
         CommandCompleteView command_complete_view = CommandCompleteView::Create(
             EventView::Create(PacketView<kLittleEndian>(std::make_shared<std::vector<uint8_t>>(std::vector<uint8_t>()))));
